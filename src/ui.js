@@ -164,6 +164,11 @@ function refresh() {
       q('.time').textContent = fmt(pos) + (dur ? '/' + fmt(dur) : '');
     }
   }
+  const sh = status.share || {}, msg = [];
+  if (sh.waiting) msg.push(`กำลังส่งไฟล์เสียงให้ผู้เล่น ${sh.waiting} คน…`);
+  if (sh.failed) msg.push(`ผู้เล่น ${sh.failed} คนรับไฟล์ไม่ได้ (เครือข่ายอาจบล็อกการเชื่อมต่อตรง) — กำลังลองใหม่`);
+  $('shareInfo').textContent = msg.join(' ');
+  $('shareInfo').classList.toggle('hidden', !isGM() || !msg.length);
   const total = metaSize(lib, st);
   $('sizeInfo').textContent = `พื้นที่รายการ: ${(total / 1000).toFixed(1)} / ${META_LIMIT / 1000} KB`;
 }

@@ -17,10 +17,11 @@
     <div class="row"><input id="urlIn" placeholder="ลิงก์ YouTube หรือลิงก์ไฟล์เสียง (.mp3/.ogg/.wav)"><button id="addUrl">เพิ่ม</button></div>
     <div class="row"><input id="nameIn" placeholder="ชื่อ (ไม่ใส่ก็ได้)"></div>
     <div class="row"><label class="btn">นำเข้าไฟล์เสียง<input type="file" id="fileIn" accept="audio/*" multiple hidden></label>
-      <span class="hint">ไฟล์ที่นำเข้าเก็บในเครื่อง — ผู้เล่นต้องนำเข้าไฟล์เดียวกันเอง หรือใช้ลิงก์แทน</span></div>
+      <span class="hint">ส่งตรงจากเครื่องคุณให้ผู้เล่นอัตโนมัติ — เปิดห้องค้างไว้จนส่งครบ</span></div>
     <div id="sizeInfo" class="hint"></div>
   </section>
 
+  <div id="shareInfo" class="note hidden"></div>
   <div id="findRow" class="row hidden"><input type="text" id="findIn" placeholder="ค้นหาเสียง…" aria-label="ค้นหาเสียง"></div>
   <section id="list"></section>
   <div class="row gmOnly hidden"><button id="stopAll" class="danger">หยุดทั้งหมด</button></div>

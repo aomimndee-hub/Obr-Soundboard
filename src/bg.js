@@ -1,11 +1,12 @@
 import OBR from '@owlbear-rodeo/sdk';
 import { LIB_KEY, ST_KEY, EM_KEY, CH_UNLOCK, curPos, isFinished, drift, spatialGain, fileKey, getFile, getLocal } from './shared.js';
+import { createShare } from './share.js';
 
 const NS_MENU = 'com.sbx.audio/menu';
 let lib = [], st = {}, items = [], dpi = 150, role = 'PLAYER', myId = '', selection = [];
 let sceneReady = false, unsubItems = null;
 const players = new Map();
-let ctx = null;
+let ctx = null, share = null;
 const getCtx = () => (ctx ||= new (window.AudioContext || window.webkitAudioContext)());
 
 // ================= Player แบบไฟล์/URL (ใช้ Web Audio -> เสียงซ้ายขวาได้) =================
@@ -187,6 +188,7 @@ function tick() {
     p.level((s.v ?? 0.8) * lv.g * master * personal, lv.pan);
   }
   status.blocked = blocked;
+  if (share) { status.share = share.summary(); if (tickN % 8 === 0) share.sync(); }
   if (tickN % 2 === 0) localStorage.setItem('sbx.status', JSON.stringify(status));
 }
 
@@ -198,6 +200,7 @@ function applyRoom(md) {
     const t = lib.find((x) => x.i === id);
     if (t && t.s !== p.track.s) { p.destroy(); players.delete(id); }
   }
+  if (share) share.sync();
 }
 async function loadScene() {
   items = await OBR.scene.items.getItems();
@@ -312,6 +315,13 @@ OBR.onReady(async () => {
   role = await OBR.player.getRole();
   selection = (await OBR.player.getSelection()) || [];
   OBR.player.onChange((p) => { role = p.role; selection = p.selection || []; updateLevels(); syncRings(); });
+  share = createShare({
+    broadcast: OBR.broadcast,
+    getLib: () => lib,
+    isPlaying: (id) => !!(st[id] || {}).p,
+    isGM: () => role === 'GM',
+    onReceived: (key) => { for (const p of players.values()) if (p.missing && fileKey(p.track) === key) p.init(); },
+  });
   applyRoom(await OBR.room.getMetadata());
   OBR.room.onMetadataChange(applyRoom);
 
