@@ -1,11 +1,28 @@
 // ส่งไฟล์เสียงจากเครื่อง GM ไปเครื่องผู้เล่นโดยตรง (WebRTC) ไม่ผ่านเว็บฝากไฟล์
-// broadcast ของ Owlbear ใช้แค่จับคู่เครื่อง: need (ขอ) -> offer (GM ตอบ) -> answer -> ส่งไฟล์
+// broadcast ของ Owlbear ใช้จับคู่เครื่อง: need (ขอ) -> offer (GM ตอบ) -> answer -> ส่งไฟล์
+// ถ้าต่อตรงไม่ได้ (เน็ต/ไฟร์วอลล์บล็อก) สลับไปส่งเป็นชิ้นเล็กๆ ผ่าน broadcast แทน: pull (ขอชุดถัดไป) -> part (ชิ้นไฟล์)
 import { NS, fileKey, getFile, putFile, hasFile } from './shared.js';
 
 const CH = NS + '/share';
 const RTC = { iceServers: [{ urls: 'stun:stun.l.google.com:19302' }] };
 const CHUNK = 16384, BUFFER_MAX = 1 << 20, MAX_SENDS = 4;
 const OFFER_WAIT = 12000, STALL = 20000, RETRY = 8000;
+// ชิ้นละ 9000 bytes = base64 12000 ตัวอักษร และเว้นจังหวะ ไม่ให้ข้อความใหญ่หรือถี่เกินไป
+const PART = 9000, WINDOW = 8, GAP = 150, GAP_MAX = 2000, PULL_WAIT = 10000, PULL_TRIES = 3;
+
+const toB64 = (buf) => btoa(String.fromCharCode(...new Uint8Array(buf)));
+const fromB64 = (s) => Uint8Array.from(atob(s), (c) => c.charCodeAt(0));
+// จับเวลาใน Worker เพราะแท็บที่อยู่เบื้องหลังถูกเบราว์เซอร์หน่วง setTimeout
+let clock = null, clockN = 0;
+const clockWait = new Map();
+function sleep(ms) {
+  if (!clock) {
+    const src = 'onmessage=(e)=>setTimeout(()=>postMessage(e.data[0]),e.data[1])';
+    clock = new Worker(URL.createObjectURL(new Blob([src], { type: 'text/javascript' })));
+    clock.onmessage = (e) => { const f = clockWait.get(e.data); clockWait.delete(e.data); if (f) f(); };
+  }
+  return new Promise((r) => { clockWait.set(++clockN, r); clock.postMessage([clockN, ms]); });
+}
 
 // รอเก็บที่อยู่เครือข่ายให้ครบก่อน จะได้ส่งข้อความจับคู่แค่ครั้งเดียว
 const gathered = (pc) => new Promise((res) => {
@@ -23,6 +40,9 @@ export function createShare({ broadcast, getLib, isPlaying, isGM, onReceived }) 
   const sends = new Map();      // rid -> การส่งที่กำลังทำอยู่ (ฝั่ง GM)
   const peers = new Map();      // connectionId -> { left, fail, ts } (ฝั่ง GM ใช้แสดงผล)
   let get = null;               // ไฟล์ที่กำลังรับอยู่ (ทีละไฟล์)
+  const pulls = new Map();      // ชุดที่ผู้เล่นขอผ่าน broadcast (ขอซ้ำชุดเดียวกัน = ส่งครั้งเดียว)
+  let relaying = false, gap = GAP;
+  let directBad = false;        // เครื่องนี้ต่อตรงไม่ได้ -> ใช้ broadcast ไปเลย
   let busy = false, fails = 0, lastReport = '', lastReportAt = 0;
 
   // ---------- ฝั่งส่ง ----------
@@ -59,6 +79,31 @@ export function createShare({ broadcast, getLib, isPlaying, isGM, onReceived }) 
     }
   }
 
+  // ส่งสำรองผ่าน broadcast: ทีละชุดตามคิว ทุกคนที่รอไฟล์เดียวกันรับจากชุดเดียวกันได้
+  async function relay() {
+    if (relaying) return;
+    relaying = true;
+    try {
+      while (pulls.size) {
+        const [id, { key, at }] = pulls.entries().next().value;
+        const listed = isGM() && getLib().some((t) => t.k === 'f' && fileKey(t) === key);
+        const blob = listed ? await getFile(key).catch(() => null) : null;
+        let bad = 0;
+        for (let i = 0, p = at; blob && bad < 5 && i < WINDOW && p < blob.size; i++, p += PART) {
+          const d = toB64(await blob.slice(p, p + PART).arrayBuffer());
+          try {
+            await broadcast.sendMessage(CH, { t: 'part', key, at: p, d }, { destination: 'REMOTE' });
+            gap = Math.max(GAP, gap * 0.9);
+          } catch (e) {                         // ถี่เกินไป -> ช้าลง แล้วส่งชิ้นเดิมอีกครั้ง
+            console.warn(e); gap = Math.min(GAP_MAX, gap * 2); bad++; i--; p -= PART;
+          }
+          await sleep(gap);
+        }
+        pulls.delete(id);
+      }
+    } catch (e) { console.warn(e); pulls.clear(); } finally { relaying = false; }
+  }
+
   // ---------- ฝั่งรับ ----------
   function startGet(track) {
     const key = fileKey(track);
@@ -68,7 +113,8 @@ export function createShare({ broadcast, getLib, isPlaying, isGM, onReceived }) 
       if (get !== g) return;
       clearTimeout(g.timer); if (g.pc) g.pc.close(); get = null;
       if (ok) { have.add(key); retryAt.delete(key); fails = 0; onReceived(key); }
-      else { retryAt.set(key, Date.now() + RETRY); if (g.pc) fails++; }
+      else if (g.pc) directBad = true;          // ต่อตรงไม่ได้ -> ลองใหม่ทันทีผ่าน broadcast
+      else { retryAt.set(key, Date.now() + RETRY); if (g.relay) fails++; }
       sync();
     };
     g.wait = (ms) => { clearTimeout(g.timer); g.timer = setTimeout(() => g.end(false), ms); };
@@ -94,6 +140,32 @@ export function createShare({ broadcast, getLib, isPlaying, isGM, onReceived }) 
         if (get === g) say({ t: 'answer', rid: g.rid, sdp: pc.localDescription.sdp });
       } catch (e) { console.warn(e); g.end(false); }
     };
+    g.pct = () => Math.floor((size / track.z) * 100);
+    if (directBad) {
+      let end = 0, tries = 0, hole = false;
+      const pull = () => {
+        if (++tries > PULL_TRIES) { g.end(false); return; }
+        hole = false; end = size + WINDOW * PART;
+        say({ t: 'pull', key, at: size });
+        clearTimeout(g.timer); g.timer = setTimeout(pull, PULL_WAIT);
+      };
+      g.relay = true;
+      g.part = async (at, d) => {
+        if (at > size && at < end && !hole) {    // มีชิ้นหาย -> รอชุดนี้ส่งจบแล้วรีบขอใหม่
+          hole = true; clearTimeout(g.timer); g.timer = setTimeout(pull, 2000);
+        }
+        if (at !== size) return;
+        const bytes = fromB64(d);
+        parts.push(bytes); size += bytes.length; tries = 0;
+        clearTimeout(g.timer); g.timer = setTimeout(pull, PULL_WAIT);
+        if (size > track.z) { g.end(false); return; }
+        if (size === track.z) {
+          try { await putFile(key, new Blob(parts)); g.end(true); } catch (e) { console.warn(e); g.end(false); }
+        } else if (size >= end) pull();
+      };
+      pull();
+      return;
+    }
     g.wait(OFFER_WAIT);
     say({ t: 'need', rid: g.rid, key });
   }
@@ -118,25 +190,27 @@ export function createShare({ broadcast, getLib, isPlaying, isGM, onReceived }) 
           .sort((a, b) => isPlaying(b.i) - isPlaying(a.i))[0];
         if (next) startGet(next);
       }
-      report(missing.length);
+      report(missing.length, get && get.relay ? get.pct() : null);
     } finally { busy = false; }
   }
-  function report(left) {
-    const fail = left > 0 && fails > 0, sig = left + '|' + fail;
+  function report(left, pct) {
+    const fail = left > 0 && fails > 0, sig = [left, fail, pct === null ? '' : Math.floor(pct / 5)].join('|');
     if (sig === lastReport && (!left || Date.now() - lastReportAt < 15000)) return;
     lastReport = sig; lastReportAt = Date.now();
-    if (!isGM()) say({ t: 'state', left, fail });
+    if (!isGM()) say({ t: 'state', left, fail, pct });
   }
 
   broadcast.onMessage(CH, ({ data: m, connectionId }) => {
     if (!m) return;
     if (m.t === 'need') startSend(m.rid, m.key);
+    else if (m.t === 'pull') { if (isGM()) { pulls.set(m.key + '|' + m.at, { key: m.key, at: m.at }); relay(); } }
+    else if (m.t === 'part') { if (get && get.relay && get.key === m.key) get.part(m.at, m.d); }
     else if (m.t === 'offer') { if (get && get.rid === m.rid) get.accept(m.sdp); }
     else if (m.t === 'answer') {
       const s = sends.get(m.rid);
       if (s && s.pc) s.pc.setRemoteDescription({ type: 'answer', sdp: m.sdp }).catch((e) => console.warn(e));
     } else if (m.t === 'state') {
-      if (m.left > 0) peers.set(connectionId, { fail: !!m.fail, ts: Date.now() }); else peers.delete(connectionId);
+      if (m.left > 0) peers.set(connectionId, { fail: !!m.fail, pct: m.pct, ts: Date.now() }); else peers.delete(connectionId);
     }
   });
 
@@ -145,7 +219,8 @@ export function createShare({ broadcast, getLib, isPlaying, isGM, onReceived }) 
     summary() {                                 // ให้หน้าต่างของ GM แสดงว่าใครยังรับไม่ครบ
       for (const [id, p] of peers) if (Date.now() - p.ts > 40000) peers.delete(id);
       const all = [...peers.values()], failed = all.filter((p) => p.fail).length;
-      return { waiting: all.length - failed, failed };
+      const slow = all.filter((p) => !p.fail && typeof p.pct === 'number').map((p) => p.pct);
+      return { waiting: all.length - failed, failed, pct: slow.length ? Math.min(...slow) : null };
     },
   };
 }
