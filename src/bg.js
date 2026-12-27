@@ -1,5 +1,5 @@
 import OBR from '@owlbear-rodeo/sdk';
-import { LIB_KEY, ST_KEY, EM_KEY, CH_UNLOCK, curPos, spatialGain, fileKey, getFile, getLocal } from './shared.js';
+import { LIB_KEY, ST_KEY, EM_KEY, CH_UNLOCK, curPos, isFinished, drift, spatialGain, fileKey, getFile, getLocal } from './shared.js';
 
 const NS_MENU = 'com.sbx.audio/menu';
 let lib = [], st = {}, items = [], dpi = 150, role = 'PLAYER', myId = '', selection = [];
@@ -11,7 +11,7 @@ const getCtx = () => (ctx ||= new (window.AudioContext || window.webkitAudioCont
 // ================= Player แบบไฟล์/URL (ใช้ Web Audio -> เสียงซ้ายขวาได้) =================
 class AudioPlayer {
   constructor(track) {
-    this.track = track; this.missing = false; this.web = true; this.el = null;
+    this.track = track; this.missing = false; this.failed = false; this.dead = false; this.web = true; this.el = null;
     this.gain = null; this.panner = null; this.lastInit = 0;
     this.init();
   }
@@ -19,14 +19,15 @@ class AudioPlayer {
     this.lastInit = Date.now();
     let src;
     if (this.track.k === 'f') {
-      const blob = await getFile(fileKey(this.track));
+      const blob = await getFile(fileKey(this.track)).catch(() => null);
+      if (this.dead) return;
       if (!blob) { this.missing = true; return; }
-      this.missing = false; src = URL.createObjectURL(blob);
+      this.missing = false; src = this.blobUrl = URL.createObjectURL(blob);
     } else src = this.track.s;
     this.src = src; this.build(true);
   }
   build(useWeb) {
-    if (this.el) { this.el.pause(); this.el.removeAttribute('src'); }
+    this.release();
     const el = new Audio();
     el.preload = 'auto';
     this.web = useWeb;
@@ -40,10 +41,18 @@ class AudioPlayer {
       this.node.connect(this.gain).connect(this.panner).connect(c.destination);
     }
     el.addEventListener('error', () => {
+      if (this.dead || this.el !== el) return;
       // เซิร์ฟเวอร์ไม่อนุญาต CORS -> เล่นแบบธรรมดา (ปรับเสียงได้ แต่แยกซ้ายขวาไม่ได้)
       if (this.web && this.track.k === 'u') this.build(false);
+      else this.failed = true;
     });
+    el.addEventListener('playing', () => { this.failed = false; });
     this.el = el;
+  }
+  release() {
+    if (this.el) { this.el.pause(); this.el.removeAttribute('src'); this.el = null; }
+    for (const n of [this.node, this.gain, this.panner]) if (n) n.disconnect();
+    this.node = this.gain = this.panner = null;
   }
   get ready() { return !!this.el && !this.missing; }
   dur() { return this.el && isFinite(this.el.duration) ? this.el.duration : 0; }
@@ -61,7 +70,7 @@ class AudioPlayer {
       this.panner.pan.setTargetAtTime(pan, t, 0.025);
     } else this.el.volume = Math.max(0, Math.min(1, g));
   }
-  destroy() { this.pause(); if (this.el) this.el.removeAttribute('src'); }
+  destroy() { this.dead = true; this.release(); if (this.blobUrl) URL.revokeObjectURL(this.blobUrl); }
 }
 
 // ================= Player แบบ YouTube (ปรับเสียงได้ แต่แยกซ้ายขวาไม่ได้) =================
@@ -78,16 +87,21 @@ function loadYT() {
 }
 class YtPlayer {
   constructor(track) {
-    this.track = track; this.ok = false; this.fails = 0; this.pending = false;
+    this.track = track; this.ok = false; this.fails = 0; this.failed = false; this.dead = false;
     this.div = document.createElement('div');
     const host = document.createElement('div');
     host.style.cssText = 'position:fixed;left:0;top:0;width:200px;height:200px;opacity:0.01;pointer-events:none;';
     host.appendChild(this.div); document.body.appendChild(host); this.host = host;
     loadYT().then(() => {
+      if (this.dead) return;
       this.p = new YT.Player(this.div, {
         width: 200, height: 200, videoId: track.s,
         playerVars: { controls: 0, disablekb: 1, playsinline: 1, rel: 0, origin: location.origin },
-        events: { onReady: () => { this.ok = true; } },
+        events: {
+          onReady: () => { this.ok = true; },
+          onError: () => { this.failed = true; },   // ลบแล้ว / ส่วนตัว / ห้ามฝัง
+          onStateChange: (e) => { if (e.data === 1) { this.fails = 0; this.failed = false; } },
+        },
       });
     });
   }
@@ -101,7 +115,7 @@ class YtPlayer {
   play() { if (this.ok) this.p.playVideo(); }
   pause() { if (this.ok && this.state() === 1) this.p.pauseVideo(); }
   level(g) { if (this.ok) this.p.setVolume(Math.round(Math.max(0, Math.min(1, g)) * 100)); }
-  destroy() { try { this.p && this.p.destroy(); } catch (e) {} this.host.remove(); }
+  destroy() { this.dead = true; try { this.p && this.p.destroy(); } catch (e) {} this.host.remove(); }
 }
 
 // ================= หา "ผู้ฟัง" และคำนวณระดับเสียงต่อ track =================
@@ -139,7 +153,7 @@ function tick() {
   const ids = new Set(lib.map((t) => t.i));
   for (const [id, p] of players) if (!ids.has(id)) { p.destroy(); players.delete(id); }
 
-  const status = { blocked, hasListener: ls.length > 0, role, pos: {}, dur: {}, missing: [], spatial: {}, ts: Date.now() };
+  const status = { blocked, hasListener: ls.length > 0, role, pos: {}, dur: {}, missing: [], failed: [], spatial: {}, ts: Date.now() };
   for (const t of lib) {
     const s = st[t.i] || {};
     let p = players.get(t.i);
@@ -150,16 +164,19 @@ function tick() {
       if (Date.now() - p.lastInit > 3000) p.init();
       continue;
     }
+    if (p.failed) {                          // กดหยุดแล้วเล่นใหม่ = ลองโหลดอีกครั้ง
+      if (s.p) status.failed.push(t.i); else { p.destroy(); players.delete(t.i); }
+      continue;
+    }
     if (!p.ready) continue;
 
     const dur = p.dur();
     const pos = curPos(s, dur);
     status.pos[t.i] = s.p ? pos : s.o || 0; status.dur[t.i] = dur;
     p.loop(s.l);
-    const finished = !s.l && dur && pos >= dur;
-    if (s.p && !finished) {
+    if (s.p && !isFinished(s, dur)) {
       if (!p.playing()) { p.seek(pos); p.play(); }
-      else if (tickN % 12 === 0 && Math.abs(p.cur() - pos) > 1.2) p.seek(pos); // แก้ drift
+      else if (tickN % 12 === 0 && drift(p.cur(), pos, dur, s.l) > 1.2) p.seek(pos); // แก้ drift
       if (p instanceof YtPlayer && !p.playing() && ++p.fails > 8) blocked = true;
     } else { p.pause(); }
 

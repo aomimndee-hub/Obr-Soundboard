@@ -28,6 +28,20 @@ export function curPos(s, dur, now = Date.now()) {
   return pos;
 }
 
+// เล่นจบแล้วหรือยัง (เฉพาะเสียงที่ไม่วนซ้ำและรู้ความยาวแล้ว)
+export function isFinished(s, dur, now = Date.now()) {
+  return !!(s && s.p && !s.l && dur > 0 && isFinite(dur) && curPos(s, dur, now) >= dur);
+}
+// ระยะที่เหลื่อมกัน (วินาที): ถ้าวนซ้ำ ท้ายเพลงกับต้นเพลงถือว่าติดกัน
+export function drift(cur, pos, dur, loop) {
+  const d = Math.abs(cur - pos);
+  return loop && dur > 0 ? Math.min(d, Math.abs(dur - d)) : d;
+}
+
+// ---------- ขนาดข้อมูลใน room metadata (นับเป็น byte: อักษรไทย 1 ตัว = 3 bytes) ----------
+export const META_LIMIT = 14000; // เผื่อไว้จากเพดาน 16KB
+export const metaSize = (lib, st) => new TextEncoder().encode(JSON.stringify(lib) + JSON.stringify(st)).length;
+
 // ---------- เสียงตามระยะ (หน่วยเป็นช่องกริด) ----------
 export function spatialGain(ePos, lPos, dpi, radius) {
   const dx = (ePos.x - lPos.x) / dpi;
