@@ -165,8 +165,8 @@ function refresh() {
     }
   }
   const sh = status.share || {}, msg = [];
-  if (sh.waiting) msg.push(`กำลังส่งไฟล์เสียงให้ผู้เล่น ${sh.waiting} คน…`);
-  if (sh.failed) msg.push(`ผู้เล่น ${sh.failed} คนรับไฟล์ไม่ได้ (เครือข่ายอาจบล็อกการเชื่อมต่อตรง) — กำลังลองใหม่`);
+  if (sh.waiting) msg.push(`กำลังส่งไฟล์เสียงให้ผู้เล่น ${sh.waiting} คน…${typeof sh.pct === 'number' ? ` ${sh.pct}% (ส่งผ่าน Owlbear ช้ากว่าปกติ)` : ''}`);
+  if (sh.failed) msg.push(`ผู้เล่น ${sh.failed} คนรับไฟล์ไม่ได้ — กำลังลองใหม่`);
   $('shareInfo').textContent = msg.join(' ');
   $('shareInfo').classList.toggle('hidden', !isGM() || !msg.length);
   const total = metaSize(lib, st);
