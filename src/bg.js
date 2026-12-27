@@ -1,6 +1,7 @@
 import OBR from '@owlbear-rodeo/sdk';
 import { LIB_KEY, ST_KEY, EM_KEY, CH_UNLOCK, curPos, isFinished, drift, spatialGain, fileKey, getFile, getLocal } from './shared.js';
 import { createShare } from './share.js';
+import { createMotion, latest } from './motion.js';
 
 const NS_MENU = 'com.sbx.audio/menu';
 let lib = [], st = {}, items = [], dpi = 150, role = 'PLAYER', myId = '', selection = [];
@@ -115,7 +116,10 @@ class YtPlayer {
   loop() {}
   play() { if (this.ok) this.p.playVideo(); }
   pause() { if (this.ok && this.state() === 1) this.p.pauseVideo(); }
-  level(g) { if (this.ok) this.p.setVolume(Math.round(Math.max(0, Math.min(1, g)) * 100)); }
+  level(g) {
+    const v = Math.round(Math.max(0, Math.min(1, g)) * 100);
+    if (this.ok && v !== this.vol) { this.vol = v; this.p.setVolume(v); } // ไม่ส่งค่าเดิมซ้ำทุกครั้งที่เมาส์ขยับ
+  }
   destroy() { this.dead = true; try { this.p && this.p.destroy(); } catch (e) {} this.host.remove(); }
 }
 
@@ -134,7 +138,7 @@ function levelFor(track, ls) {
   if (!ls.length) return { g: role === 'GM' ? 1 : 0, pan: 0, spatial: true };
   let best = { g: 0, pan: 0 };
   for (const e of ems) for (const l of ls) {
-    const r = spatialGain(e.position, l.position, dpi, e.metadata[EM_KEY].r || 8);
+    const r = spatialGain(motion.pos(e), motion.pos(l), dpi, e.metadata[EM_KEY].r || 8);
     if (r.g >= best.g) best = r;
   }
   return { g: best.g, pan: best.pan, spatial: true };
@@ -217,6 +221,8 @@ function updateLevels() {
   }
 }
 
+const motion = createMotion(updateLevels);
+
 // วงรัศมีเสียง: เป็น local item จึงเห็นเฉพาะ GM เครื่องนี้
 const RING_PREFIX = 'com.sbx.audio/ring/';
 const ringMap = new Map();
@@ -266,12 +272,22 @@ async function syncRings() {
   } catch (e) { console.warn(e); } finally { ringBusy = false; }
 }
 
-var MOVE_CHANNEL = "com.sbx.audio/pos", MOVE_TOOL = "com.sbx.audio/move", moveDrag = null, moveLast = 0;
-function moveApply(id, p) { let i = items.find((x) => x.id === id); if (i) { i.position = { x: p.x, y: p.y }; updateLevels(); } }
-function moveRings(id, p) { OBR.scene.local.updateItems((i) => i.id.startsWith(RING_PREFIX + id + "/"), (l) => { for (let r of l) r.position = { x: p.x, y: p.y }; }).catch(() => {}); }
-function moveSend(id, p) { OBR.broadcast.sendMessage(MOVE_CHANNEL, { id, p }, { destination: "REMOTE" }).catch(() => {}); }
+const MOVE_CHANNEL = 'com.sbx.audio/pos', MOVE_TOOL = 'com.sbx.audio/move', MOVE_GAP = 60, MOVE_ALIVE = 1000;
+let moveDrag = null;
+const moveRings = latest(({ id, p }) => OBR.scene.local.updateItems(
+  (i) => i.id.startsWith(RING_PREFIX + id + '/'), (l) => { for (const r of l) r.position = { x: p.x, y: p.y }; }, true), 16);
+const moveSend = latest((m) => OBR.broadcast.sendMessage(MOVE_CHANNEL, m, { destination: 'REMOTE' }), MOVE_GAP);
+function movePush(id, p, end = false) {
+  motion.set(id, p, { end });
+  moveRings({ id, p }); moveSend({ id, p: { x: p.x, y: p.y }, end });
+}
 function moveInit() {
-  OBR.broadcast.onMessage(MOVE_CHANNEL, (e) => { let d = e.data; if (d && d.id && d.p) moveApply(d.id, d.p); });
+  OBR.broadcast.onMessage(MOVE_CHANNEL, (e) => { let d = e.data; if (!d || !d.id || !d.p) return;
+    const item = items.find((x) => x.id === d.id);
+    if (item) motion.set(d.id, d.p, { glide: true, end: !!d.end, start: item.position });
+  });
+  // ถือเมาส์นิ่งๆ ก็ยังบอกเครื่องอื่นว่ากำลังลากอยู่
+  setInterval(() => { const d = moveDrag; if (d) movePush(d.id, d.p); }, MOVE_ALIVE);
   OBR.tool.createMode({
     id: MOVE_TOOL,
     icons: [{ icon: new URL("move.svg", location.href).href, label: "ลากพร้อมเสียง", filter: { activeTools: ["rodeo.owlbear.tool/move"], roles: ["GM"] } }],
@@ -288,23 +304,21 @@ function moveInit() {
       let p = { x: e.pointerPosition.x + d.off.x, y: e.pointerPosition.y + d.off.y };
       d.p = p;
       if (d.update) d.update((x) => { x.position = p; });
-      moveApply(d.id, p);
-      let n = Date.now();
-      if (n - moveLast >= 100) { moveLast = n; moveSend(d.id, p); moveRings(d.id, p); }
+      movePush(d.id, p);
     },
     onToolDragEnd: async () => {
       let d = moveDrag; if (!d) return;
       moveDrag = null; d.done = true;
       let p = d.p;
       try { p = await OBR.scene.grid.snapPosition(d.p); } catch (x) {}
-      moveApply(d.id, p); moveSend(d.id, p); moveRings(d.id, p);
+      movePush(d.id, p, true);
       try { await OBR.scene.items.updateItems([d.id], (l) => { for (let i of l) i.position = p; }); } catch (x) { console.warn(x); }
       if (d.stop) d.stop();
     },
     onToolDragCancel: () => {
       let d = moveDrag; if (!d) return;
       moveDrag = null; d.done = true;
-      moveApply(d.id, d.start); moveSend(d.id, d.start); moveRings(d.id, d.start);
+      movePush(d.id, d.start, true);
       if (d.stop) d.stop();
     },
   });
@@ -328,7 +342,7 @@ OBR.onReady(async () => {
   const onScene = async (ready) => {
     sceneReady = ready;
     if (unsubItems) { unsubItems(); unsubItems = null; }
-    if (ready) { await loadScene(); await clearRings(); syncRings(); updateLevels(); unsubItems = OBR.scene.items.onChange((i) => { items = i; updateLevels(); syncRings(); }); }
+    if (ready) { await loadScene(); await clearRings(); syncRings(); updateLevels(); unsubItems = OBR.scene.items.onChange((i) => { items = i; motion.settle(i); updateLevels(); syncRings(); }); }
     else { items = []; ringMap.clear(); }
   };
   OBR.scene.onReadyChange(onScene);
