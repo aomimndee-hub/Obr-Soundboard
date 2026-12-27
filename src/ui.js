@@ -143,6 +143,9 @@ function refresh() {
   const find = $('findIn').value.trim().toLowerCase();
   $('findRow').classList.toggle('hidden', !isGM() || (lib.length < 6 && !find));
   const names = new Map(lib.map((t) => [t.i, t.n.toLowerCase()]));
+  const rings = local.rings !== false;
+  $('ringBtn').textContent = rings ? 'เปิดอยู่' : 'ปิดอยู่';
+  $('ringBtn').setAttribute('aria-pressed', rings);
   for (const d of document.querySelectorAll('.track')) {
     d.classList.toggle('hidden', !!find && !(names.get(d.dataset.id) || '').includes(find));
     const id = d.dataset.id, s = st[id] || {}, q = (c) => d.querySelector(c);
@@ -200,6 +203,7 @@ $('stopAll').onclick = () => updateRoom((l, s) => {
   return { [ST_KEY]: next };
 });
 $('master').oninput = (e) => { const l = getLocal(); l.master = +e.target.value; setLocal(l); };
+$('ringBtn').onclick = () => { const l = getLocal(); l.rings = l.rings === false; setLocal(l); refresh(); };
 $('unlockBtn').onclick = () => OBR.broadcast.sendMessage(CH_UNLOCK, {}, { destination: 'LOCAL' });
 document.addEventListener('pointerdown', () => OBR.broadcast.sendMessage(CH_UNLOCK, {}, { destination: 'LOCAL' }).catch(() => {}), { once: true });
 
