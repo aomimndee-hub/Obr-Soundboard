@@ -153,6 +153,7 @@ function tick() {
   blocked = c.state !== 'running';
 
   const local = getLocal();
+  if ((local.rings !== false) !== ringsOn) { ringsOn = !ringsOn; syncRings(); }
   const master = local.master ?? 0.8;
   const ls = listeners();
   const ids = new Set(lib.map((t) => t.i));
@@ -226,6 +227,7 @@ const motion = createMotion(updateLevels);
 // วงรัศมีเสียง: เป็น local item จึงเห็นเฉพาะ GM เครื่องนี้
 const RING_PREFIX = 'com.sbx.audio/ring/';
 const ringMap = new Map();
+let ringsOn = getLocal().rings !== false;     // GM เปิด/ปิดได้จากหน้าต่าง Soundboard
 let ringBusy = false, ringAgain = false;
 function makeRing(item, id, radius, style) {
   const now = new Date().toISOString(), size = radius * 2 * dpi;
@@ -251,7 +253,7 @@ async function syncRings() {
       ringAgain = false;
       if (!sceneReady) break;
       const want = new Map();
-      if (role === 'GM') for (const i of items) { const m = i.metadata && i.metadata[EM_KEY]; if (m) want.set(i.id, { item: i, r: m.r || 8 }); }
+      if (role === 'GM' && ringsOn) for (const i of items) { const m = i.metadata && i.metadata[EM_KEY]; if (m) want.set(i.id, { item: i, r: m.r || 8 }); }
       const del = [], add = [];
       for (const [id, k] of ringMap) { const w = want.get(id); if (!w || w.r !== k.r || k.d !== dpi) { del.push(...k.ids); ringMap.delete(id); } }
       const mv = [];
@@ -272,56 +274,101 @@ async function syncRings() {
   } catch (e) { console.warn(e); } finally { ringBusy = false; }
 }
 
-const MOVE_CHANNEL = 'com.sbx.audio/pos', MOVE_TOOL = 'com.sbx.audio/move', MOVE_GAP = 60, MOVE_ALIVE = 1000;
-let moveDrag = null;
-const moveRings = latest(({ id, p }) => OBR.scene.local.updateItems(
-  (i) => i.id.startsWith(RING_PREFIX + id + '/'), (l) => { for (const r of l) r.position = { x: p.x, y: p.y }; }, true), 16);
+// ================= ลาก token แล้วเสียงตามทันที =================
+const MOVE_CHANNEL = 'com.sbx.audio/pos', MOVE_TOOL = 'com.sbx.audio/move', OBR_MOVE = 'rodeo.owlbear.tool/move';
+const MOVE_GAP = 60, MOVE_ALIVE = 1000;
+let moveDrag = null, perms = null;
+const add = (p, q) => ({ x: p.x + q.x, y: p.y + q.y });
+const moveRings = latest(async (list) => {
+  if (!ringMap.size) return;
+  const at = new Map(list.flatMap(({ id, p }) => ['outer', 'inner'].map((k) => [RING_PREFIX + id + '/' + k, p])));
+  await OBR.scene.local.updateItems((i) => at.has(i.id), (l) => { for (const r of l) { const p = at.get(r.id); r.position = { x: p.x, y: p.y }; } }, true);
+}, 16);
 const moveSend = latest((m) => OBR.broadcast.sendMessage(MOVE_CHANNEL, m, { destination: 'REMOTE' }), MOVE_GAP);
-function movePush(id, p, end = false) {
-  motion.set(id, p, { end });
-  moveRings({ id, p }); moveSend({ id, p: { x: p.x, y: p.y }, end });
+// ขยับทุกชิ้นที่ลากอยู่ไปจากจุดเริ่มเท่ากับ delta
+function movePush(d, end = false) {
+  const list = d.items.map((i) => ({ id: i.id, p: add(i.position, d.delta) }));
+  for (const { id, p } of list) motion.set(id, p, { end });
+  moveRings(list); moveSend({ list, end });
 }
-function moveInit() {
-  OBR.broadcast.onMessage(MOVE_CHANNEL, (e) => { let d = e.data; if (!d || !d.id || !d.p) return;
-    const item = items.find((x) => x.id === d.id);
-    if (item) motion.set(d.id, d.p, { glide: true, end: !!d.end, start: item.position });
+// ผู้เล่นลากได้เท่าที่ห้องอนุญาตตามปกติ
+function canMove(i) {
+  if (!i || i.locked || i.layer === 'FOG') return false;
+  if (role === 'GM') return true;
+  const own = i.createdUserId === myId;
+  if (!perms) return own;
+  return perms.includes(i.layer + '_UPDATE') && (own || i.layer !== 'CHARACTER' || !perms.includes('CHARACTER_OWNER_ONLY'));
+}
+// ผู้เล่น: เข้าโหมดนี้ให้เองเมื่อใช้เครื่องมือ Move ในฉากที่มีเสียงผูกอยู่ (ถ้าเปลี่ยนโหมดเอง จะไม่ดึงกลับ)
+let moveReady = false, activeTool = '', toolAt = 0, autoDone = false, autoOff = false;
+function autoMode() {
+  if (!moveReady || autoDone || autoOff || role !== 'PLAYER' || activeTool !== OBR_MOVE) return;
+  if (!items.some((i) => i.metadata && i.metadata[EM_KEY])) return;
+  autoDone = true; toolAt = Date.now();
+  OBR.tool.activateMode(OBR_MOVE, MOVE_TOOL).catch((e) => console.warn(e));
+}
+async function moveInit() {
+  OBR.broadcast.onMessage(MOVE_CHANNEL, ({ data: m }) => {
+    if (!m || !Array.isArray(m.list)) return;
+    for (const { id, p } of m.list) {
+      const item = items.find((x) => x.id === id);
+      if (item && p) motion.set(id, p, { glide: true, end: !!m.end, start: item.position });
+    }
   });
   // ถือเมาส์นิ่งๆ ก็ยังบอกเครื่องอื่นว่ากำลังลากอยู่
-  setInterval(() => { const d = moveDrag; if (d) movePush(d.id, d.p); }, MOVE_ALIVE);
-  OBR.tool.createMode({
+  setInterval(() => { if (moveDrag) movePush(moveDrag); }, MOVE_ALIVE);
+  OBR.room.onPermissionsChange((p) => { perms = p; });
+  OBR.room.getPermissions().then((p) => { perms = p; }).catch((e) => console.warn(e));
+  await OBR.tool.createMode({
     id: MOVE_TOOL,
-    icons: [{ icon: new URL("move.svg", location.href).href, label: "ลากพร้อมเสียง", filter: { activeTools: ["rodeo.owlbear.tool/move"], roles: ["GM"] } }],
+    icons: [{ icon: new URL('move.svg', location.href).href, label: 'ลากพร้อมเสียง', filter: { activeTools: [OBR_MOVE] } }],
     onToolDragStart: async (c, e) => {
-      let t = e.target;
-      if (role !== "GM" || !t || t.locked || t.layer === 'FOG') return;
-      let d = { id: t.id, start: { x: t.position.x, y: t.position.y }, p: t.position, off: { x: t.position.x - e.pointerPosition.x, y: t.position.y - e.pointerPosition.y }, update: null, stop: null, done: false };
+      const t = e.target;
+      if (e.transformer || !canMove(t)) return;
+      // ลากชิ้นที่อยู่ในกลุ่มที่เลือกไว้ = ลากทั้งกลุ่ม
+      const group = selection.includes(t.id) ? items.filter((i) => i.id !== t.id && selection.includes(i.id) && canMove(i)) : [];
+      const d = { items: [t, ...group], from: e.pointerPosition, delta: { x: 0, y: 0 }, update: null, stop: null, done: false };
       moveDrag = d;
-      if (t.layer === "CHARACTER" && !(t.metadata && t.metadata[EM_KEY])) OBR.player.select([t.id]).catch(() => {});
-      try { let [u, st] = await OBR.interaction.startItemInteraction(t); if (d.done) st(); else { d.update = u; d.stop = st; } } catch (x) { console.warn(x); }
+      if (t.layer === 'CHARACTER' && !selection.includes(t.id) && !(t.metadata && t.metadata[EM_KEY])) OBR.player.select([t.id]).catch(() => {});
+      try {
+        const [update, stop] = await OBR.interaction.startItemInteraction(d.items);
+        if (d.done) stop(); else { d.update = update; d.stop = stop; }
+      } catch (x) { console.warn(x); }
     },
     onToolDragMove: (c, e) => {
-      let d = moveDrag; if (!d) return;
-      let p = { x: e.pointerPosition.x + d.off.x, y: e.pointerPosition.y + d.off.y };
-      d.p = p;
-      if (d.update) d.update((x) => { x.position = p; });
-      movePush(d.id, p);
+      const d = moveDrag; if (!d) return;
+      d.delta = { x: e.pointerPosition.x - d.from.x, y: e.pointerPosition.y - d.from.y };
+      if (d.update) d.update((l) => { l.forEach((x, n) => { x.position = add(d.items[n].position, d.delta); }); });
+      movePush(d);
     },
     onToolDragEnd: async () => {
-      let d = moveDrag; if (!d) return;
+      const d = moveDrag; if (!d) return;
       moveDrag = null; d.done = true;
-      let p = d.p;
-      try { p = await OBR.scene.grid.snapPosition(d.p); } catch (x) {}
-      movePush(d.id, p, true);
-      try { await OBR.scene.items.updateItems([d.id], (l) => { for (let i of l) i.position = p; }); } catch (x) { console.warn(x); }
+      const lead = d.items[0].position;
+      try {                                      // เข้ากริดตามชิ้นที่จับ ชิ้นอื่นขยับเท่ากัน
+        const p = await OBR.scene.grid.snapPosition(add(lead, d.delta));
+        d.delta = { x: p.x - lead.x, y: p.y - lead.y };
+      } catch (x) { console.warn(x); }
+      movePush(d, true);
+      const to = new Map(d.items.map((i) => [i.id, add(i.position, d.delta)]));
+      try { await OBR.scene.items.updateItems([...to.keys()], (l) => { for (const i of l) i.position = to.get(i.id); }); }
+      catch (x) { console.warn(x); d.delta = { x: 0, y: 0 }; movePush(d, true); }   // บันทึกไม่ได้ -> เสียงกลับที่เดิม
       if (d.stop) d.stop();
     },
     onToolDragCancel: () => {
-      let d = moveDrag; if (!d) return;
+      const d = moveDrag; if (!d) return;
       moveDrag = null; d.done = true;
-      movePush(d.id, d.start, true);
+      d.delta = { x: 0, y: 0 }; movePush(d, true);
       if (d.stop) d.stop();
     },
   });
+  OBR.tool.onToolChange((id) => { activeTool = id; toolAt = Date.now(); autoDone = false; autoMode(); });
+  OBR.tool.onToolModeChange((id) => {
+    if (id === MOVE_TOOL) autoOff = false;
+    else if (activeTool === OBR_MOVE && autoDone && Date.now() - toolAt > 1000) autoOff = true;
+  });
+  activeTool = await OBR.tool.getActiveTool();
+  moveReady = true; autoMode();
 }
 
 OBR.onReady(async () => {
@@ -342,7 +389,7 @@ OBR.onReady(async () => {
   const onScene = async (ready) => {
     sceneReady = ready;
     if (unsubItems) { unsubItems(); unsubItems = null; }
-    if (ready) { await loadScene(); await clearRings(); syncRings(); updateLevels(); unsubItems = OBR.scene.items.onChange((i) => { items = i; motion.settle(i); updateLevels(); syncRings(); }); }
+    if (ready) { await loadScene(); await clearRings(); syncRings(); updateLevels(); autoMode(); unsubItems = OBR.scene.items.onChange((i) => { items = i; motion.settle(i); updateLevels(); syncRings(); autoMode(); }); }
     else { items = []; ringMap.clear(); }
   };
   OBR.scene.onReadyChange(onScene);
@@ -350,7 +397,7 @@ OBR.onReady(async () => {
 
   OBR.broadcast.onMessage(CH_UNLOCK, () => { getCtx().resume().catch(() => {}); tick(); });
   setInterval(tick, 250);
-  moveInit();
+  moveInit().catch((e) => console.warn(e));
 
   // เมนูคลิกขวาบนของ/token (GM) -> ผูกเสียง
   OBR.contextMenu.create({

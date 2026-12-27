@@ -54,6 +54,9 @@ h3::before{content:"";width:13px;height:9px;background:var(--sun);transform:skew
 .row{display:flex;gap:6px;align-items:center;margin:5px 0}
 .row label:first-child{white-space:nowrap}
 
+#ringBtn[aria-pressed=false]{color:var(--ink-soft);background:#d6e9f6}
+.ringRow{justify-content:space-between;margin:0;padding:0 4px 0 11px;font-size:12px;font-weight:500}
+
 /* ---------- fields ---------- */
 input[type=text],input:not([type]),select{
   flex:1;min-width:0;height:31px;padding:4px 9px;color:var(--ink);font:inherit;
